@@ -13,17 +13,45 @@ struct CSVExporter {
 
     private static let logger = Logger(subsystem: "com.gyndok.stacktrackerpro", category: "CSVExporter")
 
-    /// Exports all completed sessions to CSV matching the import format:
-    /// Date, Format, Variant, Stakes, Location, Buy-in ($), Cash-out ($), Profit/Loss ($),
-    /// Duration (hours), Hourly Rate ($/hr), Notes, Tournament Name, Finish Position,
-    /// Field Size, Rebuys, Bounties Collected, Bounty Amount
-    ///
-    /// Note: fetch failures are logged (the export will then be missing that
-    /// record type) — the signature stays non-throwing because SettingsView
-    /// owns the call site and expects a value.
-    static func exportCSV(from context: ModelContext) -> CSVExportResult {
-        let header = "Date,Format,Variant,Stakes,Location,Buy-in ($),Cash-out ($),Profit/Loss ($),Duration (hours),Hourly Rate ($/hr),Notes,Tournament Name,Finish Position,Field Size,Rebuys,Bounties Collected,Bounty Amount"
+    /// Column order for a history export. One row per tournament or cash
+    /// session, active and completed alike. Header names are the contract
+    /// the importer's aliases and the export tests both check.
+    static let columns: [String] = [
+        "Date",
+        "Status",
+        "Format",
+        "Game Type",
+        "Venue",
+        "Event Name",
+        "Stakes",
+        "Buy-in",
+        "Rebuys",
+        "Add-ons",
+        "Add-on Cost",
+        "Total Investment",
+        "Field Size",
+        "Finish Place",
+        "Payout",
+        "Profit",
+        "Bounties",
+        "Bounty Amount",
+        "Bounty Winnings",
+        "Duration (hours)",
+        "Notes",
+    ]
 
+    /// Exports every tournament and cash session. Status is not a filter:
+    /// a live tournament (and any paused or setup record) is a real row.
+    /// Fetching only `statusRaw == "completed"` dropped the in-progress
+    /// event and, when nothing was finished yet, produced no data rows.
+    ///
+    /// Buy-in is the price of one entry. Total Investment is buy-in ×
+    /// (1 + rebuys) plus player add-ons. Notes are the session's hand notes
+    /// (tournaments) or `CashSession.notes`.
+    ///
+    /// Fetch failures are logged and that record type is omitted. The
+    /// method stays non-throwing because Settings owns the call site.
+    static func exportCSV(from context: ModelContext) -> CSVExportResult {
         var rows: [(date: Date, line: String)] = []
         var cashCount = 0
         var tournamentCount = 0
@@ -32,99 +60,146 @@ struct CSVExporter {
         dateFormatter.dateFormat = "MM/dd/yyyy"
         dateFormatter.locale = Locale(identifier: "en_US_POSIX")
 
-        // Fetch completed cash sessions
         do {
-            var descriptor = FetchDescriptor<CashSession>(
-                predicate: #Predicate { $0.statusRaw == "completed" },
-                sortBy: [SortDescriptor(\.startTime)]
+            let cashSessions = try context.fetch(
+                FetchDescriptor<CashSession>(sortBy: [SortDescriptor(\.startTime)])
             )
-            descriptor.fetchLimit = nil
-            let cashSessions = try context.fetch(descriptor)
-
             for session in cashSessions {
-                let date = session.endTime ?? session.startTime
-                let dateStr = dateFormatter.string(from: date)
-                let variant = escapeCSV(session.gameTypeRaw)
-                let stakes = escapeCSV(session.stakes)
-                let location = escapeCSV(session.venueName ?? "")
-                let buyIn = session.buyInTotal
-                // Blank cash-out means "no recorded result" — preserved on import
-                let cashOutStr = session.cashOut.map(String.init) ?? ""
-                let profitStr = session.cashOut.map { String($0 - session.buyInTotal) } ?? ""
-                let durationHours = session.duration.map { $0 / 3600 }
-                let hourlyRate = session.hourlyRate
-
-                let durationStr = durationHours.map { String(format: "%.2f", $0) } ?? ""
-                let hourlyStr = hourlyRate.map { String(format: "%.2f", $0) } ?? ""
-                let notes = escapeCSV(session.notes ?? "")
-
-                let line = "\(dateStr),Cash,\(variant),\(stakes),\(location),\(buyIn),\(cashOutStr),\(profitStr),\(durationStr),\(hourlyStr),\(notes),,,,,,"
-                rows.append((date: date, line: line))
+                rows.append((
+                    date: session.date,
+                    line: csvLine(cashFields(session, dateFormatter: dateFormatter))
+                ))
                 cashCount += 1
             }
         } catch {
             logger.error("CSV export: failed to fetch cash sessions: \(error.localizedDescription, privacy: .public)")
         }
 
-        // Fetch completed tournaments
         do {
-            var descriptor = FetchDescriptor<Tournament>(
-                predicate: #Predicate { $0.statusRaw == "completed" },
-                sortBy: [SortDescriptor(\.startDate)]
+            let tournaments = try context.fetch(
+                FetchDescriptor<Tournament>(sortBy: [SortDescriptor(\.startDate)])
             )
-            descriptor.fetchLimit = nil
-            let tournaments = try context.fetch(descriptor)
-
-            for t in tournaments {
-                let date = t.endDate ?? t.startDate
-                let dateStr = dateFormatter.string(from: date)
-                let variant = escapeCSV(t.gameTypeRaw)
-                let stakes = ""
-                let location = escapeCSV(t.venueName ?? "")
-                let buyIn = t.totalInvestment
-                // Blank cash-out means "no recorded result" — preserved on import
-                let cashOutStr = t.payout.map(String.init) ?? ""
-                let profitStr = t.profit.map(String.init) ?? ""
-                let durationHours = t.duration.map { $0 / 3600 }
-                let hourlyRate: Double? = if let p = t.profit, let d = t.duration, d > 0 {
-                    Double(p) / (d / 3600)
-                } else {
-                    nil
-                }
-
-                let durationStr = durationHours.map { String(format: "%.2f", $0) } ?? ""
-                let hourlyStr = hourlyRate.map { String(format: "%.2f", $0) } ?? ""
-                let tournamentName = escapeCSV(t.name)
-                let finishStr = t.finishPosition.map(String.init) ?? ""
-                let fieldStr = t.fieldSize > 0 ? String(t.fieldSize) : ""
-                let rebuysStr = String(t.rebuysUsed)
-                let bountiesStr = String(t.bountiesCollected)
-                let bountyAmountStr = String(t.bountyAmount)
-
-                let line = "\(dateStr),Tournament,\(variant),\(stakes),\(location),\(buyIn),\(cashOutStr),\(profitStr),\(durationStr),\(hourlyStr),,\(tournamentName),\(finishStr),\(fieldStr),\(rebuysStr),\(bountiesStr),\(bountyAmountStr)"
-                rows.append((date: date, line: line))
+            for tournament in tournaments {
+                rows.append((
+                    date: tournament.startDate,
+                    line: csvLine(tournamentFields(tournament, dateFormatter: dateFormatter))
+                ))
                 tournamentCount += 1
             }
         } catch {
             logger.error("CSV export: failed to fetch tournaments: \(error.localizedDescription, privacy: .public)")
         }
 
-        // Sort all rows by date
         rows.sort { $0.date < $1.date }
 
-        let csvLines = [header] + rows.map(\.line)
-        let csvString = csvLines.joined(separator: "\n")
-
+        let csvLines = [csvLine(columns)] + rows.map(\.line)
         return CSVExportResult(
-            csvString: csvString,
+            csvString: csvLines.joined(separator: "\n"),
             totalRows: rows.count,
             cashCount: cashCount,
             tournamentCount: tournamentCount
         )
     }
 
+    // MARK: - Rows
+
+    private static func tournamentFields(_ tournament: Tournament, dateFormatter: DateFormatter) -> [String] {
+        let hours = tournamentDurationHours(tournament).map(formatHours) ?? ""
+        return [
+            dateFormatter.string(from: tournament.startDate),
+            tournament.status.label,
+            "Tournament",
+            tournament.gameTypeRaw,
+            tournament.venueName ?? "",
+            tournament.name,
+            "",
+            String(tournament.buyIn),
+            String(tournament.rebuysUsed),
+            String(tournament.playerAddOnsUsed),
+            String(tournament.addOnCost),
+            String(tournament.totalInvestment),
+            tournament.fieldSize > 0 ? String(tournament.fieldSize) : "",
+            tournament.finishPosition.map(String.init) ?? "",
+            tournament.payout.map(String.init) ?? "",
+            tournament.profit.map(String.init) ?? "",
+            String(tournament.bountiesCollected),
+            String(tournament.bountyAmount),
+            String(tournament.bountyWinnings),
+            hours,
+            tournamentNotes(tournament),
+        ]
+    }
+
+    private static func cashFields(_ session: CashSession, dateFormatter: DateFormatter) -> [String] {
+        let hours = cashDurationHours(session).map(formatHours) ?? ""
+        return [
+            dateFormatter.string(from: session.date),
+            session.status.label,
+            "Cash",
+            session.gameTypeRaw,
+            session.venueName ?? "",
+            "",
+            session.stakes,
+            String(session.buyInTotal),
+            "",
+            "",
+            "",
+            String(session.buyInTotal),
+            "",
+            "",
+            session.cashOut.map(String.init) ?? "",
+            session.profit.map(String.init) ?? "",
+            "",
+            "",
+            "",
+            hours,
+            session.notes ?? "",
+        ]
+    }
+
+    /// Session notes live on `HandNote` rows, not a single string column.
+    private static func tournamentNotes(_ tournament: Tournament) -> String {
+        tournament.sortedHandNotes
+            .map(\.descriptionText)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    /// Completed sessions use the stored duration (pauses already removed).
+    /// Live sessions report time played so far. A setup that never started
+    /// has no duration.
+    private static func tournamentDurationHours(_ tournament: Tournament) -> Double? {
+        if tournament.status == .setup && tournament.endDate == nil {
+            return nil
+        }
+        return tournament.elapsedHours
+    }
+
+    private static func cashDurationHours(_ session: CashSession) -> Double? {
+        if let duration = session.duration {
+            return duration / 3600
+        }
+        guard session.status == .active || session.status == .paused else { return nil }
+        return max(0, Date().timeIntervalSince(session.startTime) / 3600)
+    }
+
+    /// Locale-stable decimal. `String(format:)` without a locale writes
+    /// "8,00" on devices that use a comma decimal mark and splits the column.
+    private static func formatHours(_ hours: Double) -> String {
+        String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), hours)
+    }
+
+    // MARK: - CSV
+
+    private static func csvLine(_ fields: [String]) -> String {
+        fields.map(escapeCSV).joined(separator: ",")
+    }
+
+    /// RFC 4180: quote a field that contains a comma, quote, or line break,
+    /// and escape embedded quotes by doubling them.
     private static func escapeCSV(_ value: String) -> String {
-        if value.contains(",") || value.contains("\"") || value.contains("\n") {
+        if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
             let escaped = value.replacingOccurrences(of: "\"", with: "\"\"")
             return "\"\(escaped)\""
         }

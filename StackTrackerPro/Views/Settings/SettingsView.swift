@@ -53,8 +53,10 @@ struct SettingsView: View {
     @State private var importResult: CSVImportResult?
     @State private var showImportResult = false
     @State private var exportResult: CSVExportResult?
-    @State private var showExportShare = false
-    @State private var exportFileURL: URL?
+    /// The written file is the sheet item. A separate "show share sheet"
+    /// flag lets SwiftUI build the activity controller before this URL
+    /// exists; that controller never updates its items, so the save is blank.
+    @State private var exportedCSV: ExportedCSVFile?
     @State private var showExportError = false
 
     private var gameTypeRawBinding: Binding<String> {
@@ -255,11 +257,8 @@ struct SettingsView: View {
                 Text("Imported \(r.cashSessionsCreated) cash session\(r.cashSessionsCreated == 1 ? "" : "s") and \(r.tournamentsCreated) tournament\(r.tournamentsCreated == 1 ? "" : "s").\(r.duplicatesSkipped > 0 ? " \(r.duplicatesSkipped) duplicate\(r.duplicatesSkipped == 1 ? "" : "s") skipped." : "")\(r.rowsSkipped > 0 ? " \(r.rowsSkipped) row\(r.rowsSkipped == 1 ? "" : "s") skipped." : "")")
             }
         }
-        .sheet(isPresented: $showExportShare) {
-            if let url = exportFileURL {
-                ShareSheetView(items: [url])
-                    .presentationDetents([.medium])
-            }
+        .sheet(item: $exportedCSV) { file in
+            ShareSheetView(items: [file.url])
         }
         .alert("Export Failed", isPresented: $showExportError) {
             Button("OK") {}
@@ -373,13 +372,23 @@ struct SettingsView: View {
             return
         }
 
-        let fileName = "StackTrackerPro_Export_\(DateFormatter.exportDateFormatter.string(from: Date())).csv"
+        // Unique name so a second export today doesn't replace a file the
+        // share sheet is still reading.
+        let stamp = DateFormatter.exportDateFormatter.string(from: Date())
+        let suffix = UUID().uuidString.prefix(8)
+        let fileName = "StackTrackerPro_Export_\(stamp)-\(suffix).csv"
         let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
 
         do {
+            // Write the finished CSV first, then confirm the bytes on disk
+            // match. Only then present the share sheet.
             try result.csvString.write(to: tempURL, atomically: true, encoding: .utf8)
-            exportFileURL = tempURL
-            showExportShare = true
+            let written = try String(contentsOf: tempURL, encoding: .utf8)
+            guard written == result.csvString else {
+                showExportError = true
+                return
+            }
+            exportedCSV = ExportedCSVFile(url: tempURL)
         } catch {
             showExportError = true
         }
@@ -428,6 +437,12 @@ struct SettingsView: View {
 
 // MARK: - Share Sheet
 
+/// Identifiable wrapper so the written CSV drives `sheet(item:)`.
+struct ExportedCSVFile: Identifiable {
+    let url: URL
+    var id: String { url.path }
+}
+
 struct ShareSheetView: UIViewControllerRepresentable {
     let items: [Any]
 
@@ -443,7 +458,7 @@ struct ShareSheetView: UIViewControllerRepresentable {
 extension DateFormatter {
     static let exportDateFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
+        f.dateFormat = "yyyy-MM-dd-HHmmss"
         f.locale = Locale(identifier: "en_US_POSIX")
         return f
     }()

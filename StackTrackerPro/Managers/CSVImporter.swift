@@ -80,6 +80,9 @@ struct CSVImporter {
             let gameType = mapVariantToGameType(variant)
             let endTime = durationHours.map { date.addingTimeInterval($0 * 3600) }
             let isCash = format.contains("cash")
+            // New exports name the status ("Active", "Completed", …). Old
+            // files have no Status column and are finished history.
+            let resolvedStatus = resolvedStatusRaw(field(columns.status))
 
             // Dedup: skip rows matching an existing record (or an earlier row
             // in this same file) so re-importing is idempotent.
@@ -106,24 +109,34 @@ struct CSVImporter {
                     date: date
                 )
                 session.cashOut = cashOut
-                session.endTime = endTime
-                session.statusRaw = SessionStatus.completed.rawValue
+                // Only a finished session has an end time. An in-progress
+                // row's duration is "time played so far", not a close.
+                if resolvedStatus == SessionStatus.completed.rawValue {
+                    session.endTime = endTime
+                }
+                session.statusRaw = resolvedStatus
                 session.isImported = true
                 session.notes = notes
                 context.insert(session)
                 result.cashSessionsCreated += 1
             } else {
-                // Prefer the explicit Tournament Name column; old exports put
-                // the name in Notes (with empty Stakes), so fall back there.
+                // Prefer the explicit Tournament Name / Event Name column;
+                // old exports put the name in Notes (with empty Stakes).
                 let name = field(columns.tournamentName)
                     ?? notes
                     ?? "\(stakes) \(gameType.label)".trimmingCharacters(in: .whitespaces)
 
-                // The exporter writes total investment (buyIn × (1 + rebuys))
-                // into the Buy-in column; derive the base buy-in back so
-                // rebuys aren't double-counted on round-trip.
+                // Current exports write the base buy-in and a Total Investment
+                // column. Older exports stuffed total investment (buyIn ×
+                // (1 + rebuys)) into Buy-in and had no Total Investment column;
+                // derive the base back so rebuys aren't double-counted.
                 let rebuys = field(columns.rebuys).flatMap { Int($0) } ?? 0
-                let baseBuyIn = rebuys > 0 ? buyIn / (1 + rebuys) : buyIn
+                let baseBuyIn: Int
+                if columns.totalInvestment != nil {
+                    baseBuyIn = buyIn
+                } else {
+                    baseBuyIn = rebuys > 0 ? buyIn / (1 + rebuys) : buyIn
+                }
 
                 let tournament = Tournament(
                     name: name,
@@ -131,8 +144,10 @@ struct CSVImporter {
                     buyIn: baseBuyIn
                 )
                 tournament.payout = cashOut
-                tournament.endDate = endTime
-                tournament.statusRaw = TournamentStatus.completed.rawValue
+                if resolvedStatus == TournamentStatus.completed.rawValue {
+                    tournament.endDate = endTime
+                }
+                tournament.statusRaw = resolvedStatus
                 tournament.venueName = location.isEmpty ? nil : location
                 tournament.startDate = date
                 if let finish = field(columns.finishPosition).flatMap({ Int($0) }) {
@@ -142,6 +157,13 @@ struct CSVImporter {
                     tournament.fieldSize = size
                 }
                 tournament.rebuysUsed = rebuys
+                let addOnCount = field(columns.addOns).flatMap { Int($0) } ?? 0
+                let addOnCost = field(columns.addOnCost).flatMap(parseCurrency) ?? 0
+                if addOnCount > 0 || addOnCost > 0 {
+                    tournament.addOnAvailable = true
+                    tournament.playerAddOnsUsed = addOnCount
+                    tournament.addOnCost = addOnCost
+                }
                 if let bounties = field(columns.bountiesCollected).flatMap({ Int($0) }) {
                     tournament.bountiesCollected = bounties
                 }
@@ -149,6 +171,14 @@ struct CSVImporter {
                     tournament.bountyAmount = bountyAmount
                 }
                 context.insert(tournament)
+                // Notes are real session notes only on the new export. Old
+                // files used the Notes column as the tournament name.
+                if columns.totalInvestment != nil, let notes {
+                    let handNote = HandNote(timestamp: date, descriptionText: notes)
+                    handNote.tournament = tournament
+                    tournament.handNotes = (tournament.handNotes ?? []) + [handNote]
+                    context.insert(handNote)
+                }
                 result.tournamentsCreated += 1
             }
         }
@@ -178,10 +208,14 @@ struct CSVImporter {
         let duration: Int
         let notes: Int
         // Newer columns (absent in old exports)
+        let status: Int?
         let tournamentName: Int?
         let finishPosition: Int?
         let fieldSize: Int?
         let rebuys: Int?
+        let addOns: Int?
+        let addOnCost: Int?
+        let totalInvestment: Int?
         let bountiesCollected: Int?
         let bountyAmount: Int?
 
@@ -190,21 +224,30 @@ struct CSVImporter {
             func index(of key: String) -> Int? {
                 normalized.firstIndex { $0 == key || $0.hasPrefix(key) }
             }
+            // Exact match only. A prefix search for "bounties" also hits
+            // "bountywinnings", which would record winnings as the count.
+            func exact(_ key: String) -> Int? {
+                normalized.firstIndex(of: key)
+            }
             date = index(of: "date") ?? 0
+            status = exact("status")
             format = index(of: "format") ?? 1
-            variant = index(of: "variant") ?? 2
+            variant = index(of: "variant") ?? index(of: "gametype") ?? 2
             stakes = index(of: "stakes") ?? 3
-            location = index(of: "location") ?? 4
+            location = index(of: "location") ?? index(of: "venue") ?? 4
             buyIn = index(of: "buyin") ?? 5
-            cashOut = index(of: "cashout") ?? 6
+            cashOut = index(of: "cashout") ?? index(of: "payout") ?? 6
             duration = index(of: "duration") ?? 8
             notes = index(of: "notes") ?? 10
-            tournamentName = index(of: "tournamentname")
-            finishPosition = index(of: "finishposition")
+            tournamentName = index(of: "tournamentname") ?? index(of: "eventname")
+            finishPosition = index(of: "finishposition") ?? index(of: "finishplace")
             fieldSize = index(of: "fieldsize")
             rebuys = index(of: "rebuys")
-            bountiesCollected = index(of: "bountiescollected")
-            bountyAmount = index(of: "bountyamount")
+            addOns = exact("addons")
+            addOnCost = exact("addoncost")
+            totalInvestment = exact("totalinvestment")
+            bountiesCollected = exact("bountiescollected") ?? exact("bounties")
+            bountyAmount = exact("bountyamount")
         }
 
         static func normalize(_ value: String) -> String {
@@ -347,6 +390,21 @@ struct CSVImporter {
         if let intVal = Int(cleaned) { return intVal }
         if let doubleVal = Double(cleaned) { return Int(doubleVal) }
         return nil
+    }
+
+    /// "Active" / "active" / "Completed". Missing or unknown values are
+    /// finished history, which is what pre-status exports contained.
+    private static func resolvedStatusRaw(_ label: String?) -> String {
+        let fallback = TournamentStatus.completed.rawValue
+        guard let label, !label.isEmpty else { return fallback }
+        let lowered = label.lowercased()
+        if TournamentStatus(rawValue: lowered) != nil { return lowered }
+        if let match = TournamentStatus.allCases.first(where: {
+            $0.label.caseInsensitiveCompare(label) == .orderedSame
+        }) {
+            return match.rawValue
+        }
+        return fallback
     }
 
     private static func mapVariantToGameType(_ variant: String) -> GameType {

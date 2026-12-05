@@ -543,7 +543,7 @@ final class CSVRoundTripTests: XCTestCase {
         XCTAssertEqual(t.bountiesCollected, 3)
         XCTAssertEqual(t.bountyAmount, 50)
         XCTAssertEqual(t.buyIn, 250,
-                       "base buy-in must be derived back from the exported total investment")
+                       "base buy-in is its own column and must not be divided by rebuys again")
         XCTAssertEqual(t.payout, 1_000)
         XCTAssertEqual(t.venueName, "Aria")
 
@@ -614,6 +614,198 @@ final class CSVRoundTripTests: XCTestCase {
         XCTAssertEqual(session.venueName, "Bellagio, Las Vegas")
         XCTAssertEqual(session.notes, "Line one, with comma\nline two \"quoted\"")
         XCTAssertEqual(session.cashOut, 650)
+    }
+
+    /// The December 5, 2026 export was empty even though history existed,
+    /// including a live PLO at Champions Club. The CSV must contain that
+    /// live tournament and every finished one, one row each, with the
+    /// fields the model actually stores.
+    @MainActor
+    func testExportIncludesActiveAndCompletedTournaments() throws {
+        let container = try makeInMemoryContainer()
+        let context = container.mainContext
+        let calendar = Calendar(identifier: .gregorian)
+
+        let championsDay = calendar.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 12))!
+        let mainEventDay = calendar.date(from: DateComponents(year: 2026, month: 11, day: 20, hour: 12))!
+        let flightDay = calendar.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 12))!
+
+        let noteText = "Seat 2, table 4\nSaid \"nice hand\" after the cooler."
+
+        let live = Tournament(name: "Friday PLO", gameType: .plo, buyIn: 600, startDate: championsDay)
+        live.venueName = "Champions Club"
+        live.statusRaw = TournamentStatus.active.rawValue
+        live.actualStartDate = Date().addingTimeInterval(-2 * 3600)
+        live.fieldSize = 48
+        live.rebuysUsed = 1
+        live.addOnAvailable = true
+        live.addOnCost = 100
+        live.playerAddOnsUsed = 1
+        live.bountiesCollected = 2
+        live.bountyAmount = 75
+        let note = HandNote(timestamp: championsDay, descriptionText: noteText)
+        live.handNotes = [note]
+        context.insert(live)
+
+        let finished = Tournament(name: "Main Event", gameType: .nlh, buyIn: 250,
+                                  bountyAmount: 50, startDate: mainEventDay)
+        finished.statusRaw = TournamentStatus.completed.rawValue
+        finished.endDate = mainEventDay.addingTimeInterval(8 * 3600)
+        finished.venueName = "Aria, Las Vegas"
+        finished.finishPosition = 14
+        finished.fieldSize = 375
+        finished.rebuysUsed = 2
+        finished.bountiesCollected = 3
+        finished.payout = 1_000
+        context.insert(finished)
+
+        let paused = Tournament(name: "Flight B", gameType: .nlh, buyIn: 400, startDate: flightDay)
+        paused.venueName = "Wynn"
+        paused.statusRaw = TournamentStatus.paused.rawValue
+        context.insert(paused)
+
+        try context.save()
+
+        let export = CSVExporter.exportCSV(from: context)
+
+        XCTAssertFalse(export.csvString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        XCTAssertNotEqual(export.csvString, CSVExporter.columns.joined(separator: ","),
+                          "a header with no data rows is the blank export")
+        XCTAssertEqual(export.tournamentCount, 3)
+        XCTAssertEqual(export.cashCount, 0)
+        XCTAssertEqual(export.totalRows, 3)
+
+        let parsed = CSVImporter.parseCSV(export.csvString)
+        XCTAssertEqual(parsed.count, 4, "header plus one row per tournament, quoted newlines included")
+        XCTAssertEqual(parsed[0], CSVExporter.columns)
+
+        let required = [
+            "Date", "Venue", "Event Name", "Game Type", "Buy-in", "Rebuys", "Add-ons",
+            "Total Investment", "Field Size", "Finish Place", "Payout", "Profit",
+            "Bounties", "Duration (hours)", "Notes",
+        ]
+        for column in required {
+            XCTAssertTrue(parsed[0].contains(column), "missing \(column)")
+        }
+
+        let liveRow = try rowByEventName("Friday PLO", in: parsed)
+        XCTAssertEqual(liveRow["Date"], "12/05/2026")
+        XCTAssertEqual(liveRow["Status"], "Active")
+        XCTAssertEqual(liveRow["Format"], "Tournament")
+        XCTAssertEqual(liveRow["Game Type"], "PLO")
+        XCTAssertEqual(liveRow["Venue"], "Champions Club")
+        XCTAssertEqual(liveRow["Event Name"], "Friday PLO")
+        XCTAssertEqual(liveRow["Buy-in"], "600")
+        XCTAssertEqual(liveRow["Rebuys"], "1")
+        XCTAssertEqual(liveRow["Add-ons"], "1")
+        XCTAssertEqual(liveRow["Add-on Cost"], "100")
+        XCTAssertEqual(liveRow["Total Investment"], "1300")
+        XCTAssertEqual(liveRow["Field Size"], "48")
+        XCTAssertEqual(liveRow["Finish Place"], "")
+        XCTAssertEqual(liveRow["Payout"], "")
+        XCTAssertEqual(liveRow["Profit"], "")
+        XCTAssertEqual(liveRow["Bounties"], "2")
+        XCTAssertEqual(liveRow["Bounty Amount"], "75")
+        XCTAssertEqual(liveRow["Bounty Winnings"], "150")
+        XCTAssertEqual(liveRow["Notes"], noteText)
+        let liveHours = try XCTUnwrap(Double(liveRow["Duration (hours)"] ?? ""))
+        XCTAssertEqual(liveHours, 2.0, accuracy: 0.05)
+
+        let finishedRow = try rowByEventName("Main Event", in: parsed)
+        XCTAssertEqual(finishedRow["Date"], "11/20/2026")
+        XCTAssertEqual(finishedRow["Status"], "Completed")
+        XCTAssertEqual(finishedRow["Game Type"], "NLH")
+        XCTAssertEqual(finishedRow["Venue"], "Aria, Las Vegas")
+        XCTAssertEqual(finishedRow["Buy-in"], "250")
+        XCTAssertEqual(finishedRow["Rebuys"], "2")
+        XCTAssertEqual(finishedRow["Total Investment"], "750")
+        XCTAssertEqual(finishedRow["Field Size"], "375")
+        XCTAssertEqual(finishedRow["Finish Place"], "14")
+        XCTAssertEqual(finishedRow["Payout"], "1000")
+        XCTAssertEqual(finishedRow["Profit"], "400")
+        XCTAssertEqual(finishedRow["Bounties"], "3")
+        XCTAssertEqual(finishedRow["Bounty Amount"], "50")
+        XCTAssertEqual(finishedRow["Bounty Winnings"], "150")
+        XCTAssertEqual(finishedRow["Duration (hours)"], "8.00")
+
+        let pausedRow = try rowByEventName("Flight B", in: parsed)
+        XCTAssertEqual(pausedRow["Status"], "Paused")
+        XCTAssertEqual(pausedRow["Venue"], "Wynn")
+        XCTAssertEqual(pausedRow["Buy-in"], "400")
+
+        // Quoting survived a file round-trip, and the live buy-in stayed 600
+        // (not total investment, and not buy-in divided by rebuys).
+        let url = try writeTempCSV(export.csvString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let destination = try makeInMemoryContainer()
+        let imported = CSVImporter.importCSV(from: url, into: destination.mainContext)
+        XCTAssertEqual(imported.tournamentsCreated, 3)
+        XCTAssertEqual(imported.rowsSkipped, 0)
+
+        let restored = try destination.mainContext.fetch(FetchDescriptor<Tournament>())
+        let restoredLive = try XCTUnwrap(restored.first { $0.venueName == "Champions Club" })
+        XCTAssertEqual(restoredLive.name, "Friday PLO")
+        XCTAssertEqual(restoredLive.gameType, .plo)
+        XCTAssertEqual(restoredLive.status, .active)
+        XCTAssertEqual(restoredLive.buyIn, 600)
+        XCTAssertEqual(restoredLive.rebuysUsed, 1)
+        XCTAssertEqual(restoredLive.playerAddOnsUsed, 1)
+        XCTAssertEqual(restoredLive.addOnCost, 100)
+        XCTAssertEqual(restoredLive.totalInvestment, 1300)
+        XCTAssertEqual(restoredLive.bountiesCollected, 2)
+        XCTAssertEqual(restoredLive.bountyAmount, 75)
+        XCTAssertEqual(restoredLive.bountyWinnings, 150)
+        XCTAssertNil(restoredLive.payout)
+        XCTAssertEqual(restoredLive.handNotes?.first?.descriptionText, noteText)
+
+        let restoredMain = try XCTUnwrap(restored.first { $0.name == "Main Event" })
+        XCTAssertEqual(restoredMain.status, .completed)
+        XCTAssertEqual(restoredMain.buyIn, 250)
+        XCTAssertEqual(restoredMain.finishPosition, 14)
+        XCTAssertEqual(restoredMain.profit, 400)
+    }
+
+    /// Pre-fix files stored total investment in the Buy-in column and had no
+    /// Total Investment header. That derivation has to keep working.
+    @MainActor
+    func testLegacyTournamentBuyInIsDerivedWithoutTotalInvestmentColumn() throws {
+        let csv = """
+        Date,Format,Variant,Stakes,Location,Buy-in ($),Cash-out ($),Profit/Loss ($),Duration (hours),Hourly Rate ($/hr),Notes,Tournament Name,Finish Position,Field Size,Rebuys,Bounties Collected,Bounty Amount
+        01/16/2026,Tournament,NLH,,Aria,750,1000,400,8.00,50.00,,Main Event,14,375,2,3,50
+        """
+        let url = try writeTempCSV(csv)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let container = try makeInMemoryContainer()
+        let result = CSVImporter.importCSV(from: url, into: container.mainContext)
+        XCTAssertEqual(result.tournamentsCreated, 1)
+        XCTAssertEqual(result.rowsSkipped, 0)
+
+        let tournament = try XCTUnwrap(
+            try container.mainContext.fetch(FetchDescriptor<Tournament>()).first
+        )
+        XCTAssertEqual(tournament.name, "Main Event")
+        XCTAssertEqual(tournament.buyIn, 250)
+        XCTAssertEqual(tournament.rebuysUsed, 2)
+        XCTAssertEqual(tournament.bountiesCollected, 3)
+        XCTAssertEqual(tournament.bountyAmount, 50)
+        XCTAssertEqual(tournament.payout, 1000)
+        XCTAssertEqual(tournament.finishPosition, 14)
+        XCTAssertEqual(tournament.fieldSize, 375)
+        XCTAssertEqual(tournament.status, .completed)
+        XCTAssertTrue(tournament.handNotes?.isEmpty ?? true,
+                      "legacy Notes column is the name fallback, not a session note")
+    }
+
+    private func rowByEventName(_ name: String, in rows: [[String]]) throws -> [String: String] {
+        let header = try XCTUnwrap(rows.first)
+        let nameIndex = try XCTUnwrap(header.firstIndex(of: "Event Name"))
+        let match = try XCTUnwrap(rows.dropFirst().first { $0.count > nameIndex && $0[nameIndex] == name })
+        var fields: [String: String] = [:]
+        for (index, column) in header.enumerated() where index < match.count {
+            fields[column] = match[index]
+        }
+        return fields
     }
 }
 

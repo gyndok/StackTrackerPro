@@ -299,6 +299,14 @@ final class Tournament {
         return activeSeconds(until: end)
     }
 
+    /// Hours of play excluding pauses. A finished tournament stops at
+    /// `endDate`; a live one runs through now so an export can show time
+    /// already played instead of a blank duration.
+    var elapsedHours: Double {
+        let seconds = duration ?? activeSeconds(until: .now)
+        return seconds / 3600
+    }
+
     var durationFormatted: String {
         let elapsed = duration ?? activeSeconds(until: .now)
         let hours = Int(elapsed) / 3600
