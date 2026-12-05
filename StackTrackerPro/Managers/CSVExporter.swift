@@ -46,8 +46,9 @@ struct CSVExporter {
     /// event and, when nothing was finished yet, produced no data rows.
     ///
     /// Buy-in is the price of one entry. Total Investment is buy-in ×
-    /// (1 + rebuys) plus player add-ons. Notes are the session's hand notes
-    /// (tournaments) or `CashSession.notes`.
+    /// (1 + rebuys) plus player add-ons. Notes are the session's hand notes.
+    /// Cash rows also include `CashSession.notes` when that string is not
+    /// already one of the hand notes.
     ///
     /// Fetch failures are logged and that record type is omitted. The
     /// method stays non-throwing because Settings owns the call site.
@@ -153,17 +154,32 @@ struct CSVExporter {
             "",
             "",
             hours,
-            session.notes ?? "",
+            cashNotes(session),
         ]
     }
 
-    /// Session notes live on `HandNote` rows, not a single string column.
+    /// Notes taken at the table are `HandNote` rows. Cash sessions also keep
+    /// a single `notes` string from older imports; include it when it is not
+    /// already one of those rows.
     private static func tournamentNotes(_ tournament: Tournament) -> String {
-        tournament.sortedHandNotes
+        noteLines(tournament.sortedHandNotes, extra: nil)
+    }
+
+    private static func cashNotes(_ session: CashSession) -> String {
+        noteLines(session.sortedHandNotes, extra: session.notes)
+    }
+
+    private static func noteLines(_ notes: [HandNote], extra: String?) -> String {
+        var parts = notes
             .map(\.descriptionText)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-            .joined(separator: "\n")
+        if let extra = extra?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !extra.isEmpty,
+           !parts.contains(extra) {
+            parts.append(extra)
+        }
+        return parts.joined(separator: "\n")
     }
 
     /// Completed sessions use the stored duration (pauses already removed).

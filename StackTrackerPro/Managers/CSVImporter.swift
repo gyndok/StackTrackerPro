@@ -118,12 +118,23 @@ struct CSVImporter {
                 session.isImported = true
                 session.notes = notes
                 context.insert(session)
+                // The cash notes pane reads HandNote rows, not `session.notes`.
+                // Keep the string too so older readers and the round-trip of
+                // `CashSession.notes` still see it.
+                if let notes {
+                    let handNote = HandNote(timestamp: date, descriptionText: notes)
+                    handNote.cashSession = session
+                    session.handNotes = (session.handNotes ?? []) + [handNote]
+                    context.insert(handNote)
+                }
                 result.cashSessionsCreated += 1
             } else {
-                // Prefer the explicit Tournament Name / Event Name column;
-                // old exports put the name in Notes (with empty Stakes).
+                // Old exports stored the tournament name in Notes. New exports
+                // put real hand notes there, so that fallback would title the
+                // event with the note text when Event Name is blank.
+                let legacyName = columns.totalInvestment == nil ? notes : nil
                 let name = field(columns.tournamentName)
-                    ?? notes
+                    ?? legacyName
                     ?? "\(stakes) \(gameType.label)".trimmingCharacters(in: .whitespaces)
 
                 // Current exports write the base buy-in and a Total Investment

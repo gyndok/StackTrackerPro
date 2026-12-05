@@ -797,6 +797,88 @@ final class CSVRoundTripTests: XCTestCase {
                       "legacy Notes column is the name fallback, not a session note")
     }
 
+    /// Cash notes taken in the app are HandNote rows. `CashSession.notes` stays
+    /// nil, and the notes pane only lists hand notes, so both sides of the
+    /// export have to use that relationship.
+    @MainActor
+    func testCashHandNotesRoundTripThroughCSV() throws {
+        let container = try makeInMemoryContainer()
+        let context = container.mainContext
+        let noteText = "Won a pot, then tilted"
+
+        let cash = CashSession(stakes: "1/3", gameType: .nlh, buyInTotal: 300, venueName: "Bellagio", date: Date())
+        cash.statusRaw = SessionStatus.completed.rawValue
+        cash.cashOut = 450
+        let note = HandNote(descriptionText: noteText)
+        cash.handNotes = [note]
+        context.insert(cash)
+        try context.save()
+
+        let export = CSVExporter.exportCSV(from: context)
+        let parsed = CSVImporter.parseCSV(export.csvString)
+        let row = try rowByColumn("Format", equals: "Cash", in: parsed)
+        XCTAssertEqual(row["Notes"], noteText)
+        XCTAssertEqual(row["Stakes"], "1/3")
+
+        let url = try writeTempCSV(export.csvString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let destination = try makeInMemoryContainer()
+        let imported = CSVImporter.importCSV(from: url, into: destination.mainContext)
+        XCTAssertEqual(imported.cashSessionsCreated, 1)
+
+        let restored = try XCTUnwrap(
+            try destination.mainContext.fetch(FetchDescriptor<CashSession>()).first
+        )
+        XCTAssertEqual(restored.notes, noteText)
+        XCTAssertEqual(restored.sortedHandNotes.map(\.descriptionText), [noteText])
+    }
+
+    /// A new-format row with a blank event name must not adopt the hand-note
+    /// text as the tournament title.
+    @MainActor
+    func testBlankEventNameDoesNotUseNotesAsTitle() throws {
+        let container = try makeInMemoryContainer()
+        let context = container.mainContext
+        let noteText = "Said \"nice hand\" after the cooler."
+        let day = Calendar(identifier: .gregorian).date(
+            from: DateComponents(year: 2026, month: 12, day: 5, hour: 12)
+        )!
+
+        let tournament = Tournament(name: "", gameType: .plo, buyIn: 600, startDate: day)
+        tournament.statusRaw = TournamentStatus.completed.rawValue
+        tournament.endDate = day.addingTimeInterval(3600)
+        tournament.venueName = "Champions Club"
+        tournament.payout = 0
+        let note = HandNote(descriptionText: noteText)
+        tournament.handNotes = [note]
+        context.insert(tournament)
+        try context.save()
+
+        let export = CSVExporter.exportCSV(from: context)
+        let url = try writeTempCSV(export.csvString)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let destination = try makeInMemoryContainer()
+        _ = CSVImporter.importCSV(from: url, into: destination.mainContext)
+        let restored = try XCTUnwrap(
+            try destination.mainContext.fetch(FetchDescriptor<Tournament>()).first
+        )
+        XCTAssertFalse(restored.name.contains("nice hand"))
+        XCTAssertEqual(restored.name, GameType.plo.label)
+        XCTAssertEqual(restored.handNotes?.first?.descriptionText, noteText)
+    }
+
+    private func rowByColumn(_ column: String, equals value: String, in rows: [[String]]) throws -> [String: String] {
+        let header = try XCTUnwrap(rows.first)
+        let index = try XCTUnwrap(header.firstIndex(of: column))
+        let match = try XCTUnwrap(rows.dropFirst().first { $0.count > index && $0[index] == value })
+        var fields: [String: String] = [:]
+        for (offset, name) in header.enumerated() where offset < match.count {
+            fields[name] = match[offset]
+        }
+        return fields
+    }
+
     private func rowByEventName(_ name: String, in rows: [[String]]) throws -> [String: String] {
         let header = try XCTUnwrap(rows.first)
         let nameIndex = try XCTUnwrap(header.firstIndex(of: "Event Name"))
